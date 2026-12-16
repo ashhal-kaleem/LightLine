@@ -175,6 +175,27 @@ struct AiTarget {
 }
 
 // Code sent with a question.
+/// What Claude Code is asked for "Fix with Claude Code": the problem and its
+/// code follow.
+const CLAUDE_CODE_FIX: &str = "Fix this problem in the file. Change the file itself, \
+     then say in one sentence what you changed.";
+
+/// The problem on `line` that the cursor is in: one whose range holds the
+/// column first, then the most severe on the line.
+fn diagnostic_at(diagnostics: &[LspDiagnostic], line: u32, column: u32) -> Option<&LspDiagnostic> {
+    let at = |position: lsp::Position| (position.line, position.character);
+    diagnostics
+        .iter()
+        .filter(|diagnostic| {
+            diagnostic.range.start.line <= line && line <= diagnostic.range.end.line
+        })
+        .min_by_key(|diagnostic| {
+            let range = diagnostic.range;
+            let inside = at(range.start) <= (line, column) && (line, column) <= at(range.end);
+            (!inside, diagnostic.severity)
+        })
+}
+
 struct AiContext {
     label: String,
     code: String,
@@ -260,6 +281,7 @@ impl ChatEntry {
                     path: chip.path.clone(),
                     label: chip.label.clone(),
                     warn: chip.warn,
+                    stored: None,
                 })
                 .collect(),
             steps: self
@@ -303,6 +325,8 @@ impl ChatEntry {
                 .iter()
                 .map(|(state, text)| (state.key().to_string(), text.clone()))
                 .collect(),
+            // Saving copies pictures from the chips' files.
+            images: Vec::new(),
         }
     }
 
@@ -318,6 +342,7 @@ impl ChatEntry {
         };
         let mut entry = Self::new(role, stored.text.clone(), stored.prompt.clone());
         entry.context = stored.context.clone();
+        entry.images = stored.images.clone();
         entry.chips = stored
             .chips
             .iter()
@@ -525,6 +550,9 @@ pub(super) struct AiChat {
     pub(super) composer_rows: RefCell<Vec<super::ai_composer::ComposerRow>>,
     /// The first wrapped line shown when the text is taller than the box.
     pub(super) composer_first: Cell<usize>,
+    /// Picture chips' thumbnails by file, decoded on a worker the first
+    /// time a chip is painted; None while it's read, or when it can't be.
+    pub(super) thumbnails: RefCell<HashMap<PathBuf, Option<super::image_view::ImageAsset>>>,
     /// Text just copied with a Copy icon, which shows a tick meanwhile.
     pub(super) copied: Option<String>,
     /// Files to send with the next question (ai_attach.rs).
@@ -640,6 +668,7 @@ impl AiChat {
             composer_lines: RefCell::default(),
             composer_rows: RefCell::default(),
             composer_first: Cell::new(0),
+            thumbnails: RefCell::default(),
             copied: None,
             attachments: Vec::new(),
             mention_selected: 0,
@@ -1329,15 +1358,10 @@ impl App {
         if !self.ai_editable() {
             return None;
         }
-        let line = self.view().cursor.line as u32;
-        self.tab()
-            .diagnostics
-            .iter()
-            .filter(|diagnostic| {
-                diagnostic.range.start.line <= line && line <= diagnostic.range.end.line
-            })
-            .min_by_key(|diagnostic| diagnostic.severity)
-            .cloned()
+        let cursor = self.view().cursor;
+        let text = self.doc().line(cursor.line);
+        let column = text[..cursor.byte.min(text.len())].encode_utf16().count() as u32;
+        diagnostic_at(&self.tab().diagnostics, cursor.line as u32, column).cloned()
     }
 
     /// Runs `task` on the selection (or on the error at the cursor), showing
@@ -1352,11 +1376,19 @@ impl App {
             self.status = "Connect a model in the AI Assistant first".into();
             return;
         }
-        if self.ai.busy() {
+        // Claude Code takes the question into its queue; the others answer
+        // one at a time.
+        if self.ai.busy() && !self.claude_can_queue() {
             self.status = "The assistant is still answering (Esc in its box stops it)".into();
             return;
         }
-        let (shown, instruction) = task.wording();
+        let (shown, mut instruction) = task.wording();
+        // Claude Code edits the file itself (asking first in Ask before
+        // edits), so it isn't asked for replacement lines.
+        let claude = self.claude_code_on();
+        if claude && task == AiTask::FixError {
+            instruction = CLAUDE_CODE_FIX;
+        }
         if task == AiTask::ExplainFile {
             if !self.ai_editable() {
                 self.status = "Open a file first".into();
@@ -1433,7 +1465,7 @@ impl App {
                 byte: self.doc().line(last).len(),
             }
         };
-        if task == AiTask::FixError {
+        if task == AiTask::FixError && !claude {
             // Select what the fix will replace, so it's visible before
             // Replace is clicked.
             self.view_mut().selection_anchor = Some(start);
@@ -1451,7 +1483,7 @@ impl App {
         let message = diagnostic.message.lines().next().unwrap_or("").trim();
         let line = diagnostic.range.start.line + 1;
         let mut instruction = format!("{instruction}\n\nThe {kind}, on line {line}:\n{message}");
-        if task == AiTask::FixError {
+        if task == AiTask::FixError && !claude {
             // Only the error's block is rewritten; the lines around it help
             // the model understand it.
             let around_first = error_first.saturating_sub(ERROR_CONTEXT_EXPLAIN);
@@ -2231,6 +2263,32 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_problem_under_the_cursor_wins_over_a_worse_one_on_its_line() {
+        let problem = |severity: u8, from: u32, to: u32| LspDiagnostic {
+            range: lsp::Range {
+                start: lsp::Position {
+                    line: 3,
+                    character: from,
+                },
+                end: lsp::Position {
+                    line: 3,
+                    character: to,
+                },
+            },
+            severity,
+            message: format!("{severity}"),
+            raw: serde_json::Value::Null,
+            origin: None,
+        };
+        let list = [problem(1, 0, 4), problem(2, 10, 14)];
+        // On the warning: the warning, though the error is on the line too.
+        assert_eq!(diagnostic_at(&list, 3, 12).unwrap().severity, 2);
+        // Between them: the error, as the most severe on the line.
+        assert_eq!(diagnostic_at(&list, 3, 7).unwrap().severity, 1);
+        assert!(diagnostic_at(&list, 4, 0).is_none());
+    }
 
     #[test]
     fn model_picker_groups_filters_and_deduplicates_models() {
